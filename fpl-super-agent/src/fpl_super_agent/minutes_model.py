@@ -1,98 +1,132 @@
-"""Minutes and availability probability model: predicting minutes played and selection status.
+"""Minutes and availability probability model.
 
 Responsibilities:
-- Model P(playing >60 mins), P(playing >90 mins), and E[minutes] for FPL players
-- Use logistic regression / beta binomial on historical data
-- Features: form, xG, position, fixture difficulty, previous minutes, start rate
-- Temporal split only: train on earlier GWs, test on later GWs (no data leakage)
-- Output confidence bounds on all predictions
-- Simple model before adding LightGBM (requires >500 validated data points)
+- Estimate P(minutes > 0), P(minutes >= 60), P(minutes >= 90 = full match),
+  and expected minutes.
+- Fit a beta distribution to minutes share, regularized logistic models for
+  availability thresholds, and a ridge regression for expected minutes.
+- Use strictly chronological, lagged features to avoid leakage: features for a
+  player-Gameweek are derived only from that player's *earlier* Gameweeks.
+- Report low confidence and prior-only outputs when untrained.
 
-Design notes:
-- Integrates with ExpectedPointsBaseline and PlayerIntelligence output
-- Uses historical element_summary data from SQLite (populated by data_loader)
-- Features derived from: form, ep_next/xG, position, opponent difficulty, minutes history
-- Beta binomial model for minutes distribution (share of total team minutes)
-- All predictions carry confidence/uncertainty estimates
-- Baseline model before considering LightGBM/sklearn (will add when sufficient data)
+Notes:
+- ``p_playing_any = P(minutes > 0)`` is the probability a player appears.
+  Consequently ``P(minutes == 0) = 1 - p_playing_90``? No -- it equals
+  ``1 - p_playing_any``.  Captaincy uses that exact probability for the
+  vice-captain rule.
+- ``p_playing_90`` and ``p_full_match`` both represent P(minutes >= 90),
+  labelled as such because 90 is the maximum regulation-time minutes.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+import math
+import sqlite3
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 import numpy as np
-from scipy import stats
+from scipy import optimize, stats
 
 from .config import load_settings
 from .expected_points import ExpectedPointsBaseline
 
-
-# --------------------------------------------------------------------------- #
-# Model configuration
-# --------------------------------------------------------------------------- #
-
 # Minimum data points required before considering LightGBM/ML enhancement
 MIN_DATA_FOR_ML = 500
 
-# Default model: beta binomial for minutes share, logistic for >60/>90 probability
 DEFAULT_MODEL = "beta_binomial_logistic"
 
-# Smoothing priors for beta distribution (prevents zero probabilities)
-BETA_ALPHA_PRIOR = 1.0  # pseudo-observations
+# Smoothing priors for the beta distribution
+BETA_ALPHA_PRIOR = 1.0
 BETA_BETA_PRIOR = 1.0
 
-
-# --------------------------------------------------------------------------- #
-# Minutes model result
-# --------------------------------------------------------------------------- #
+FEATURE_NAMES = ["previous_minutes", "form", "xg", "position", "fixture_difficulty"]
 
 
 @dataclass
 class MinutesResult:
-    """Result from minutes probability model."""
+    """Result from the minutes probability model."""
 
-    player_id: int
-    # Probabilities
-    p_playing_60: float  # P(minutes > 60)
-    p_playing_90: float  # P(minutes > 90)
-    p_full_match: float  # P(minutes == 90) approx
-    # Expected values
-    expected_minutes: float  # E[minutes]
-    # Confidence/uncertainty
-    confidence: float  # 0-1, higher = more certain
-    # Model info
-    model_name: str
-    data_points: int  # number of observations used
-    # Feature contributions (simple)
-    form_contribution: float  # impact of form on probability
-    xg_contribution: float  # impact of xG on probability
-    # Observed vs predicted
-    observed_minutes: Optional[float] = None  # from historical data
+    player_id: int = 0
+    p_playing_60: float = 0.0  # P(minutes >= 60)
+    p_playing_90: float = 0.0  # P(minutes >= 90, full match)
+    p_full_match: float = 0.0  # P(minutes >= 90) approx
+    expected_minutes: float = 0.0  # E[minutes]
+    confidence: float = 0.0  # 0-1, higher = more certain
+    model_name: str = DEFAULT_MODEL
+    data_points: int = 0
+    form_contribution: float = 0.0
+    xg_contribution: float = 0.0
+    observed_minutes: float | None = None
+    p_playing_any: float | None = None  # P(minutes > 0)
+
+    @property
+    def p_zero_minutes(self) -> float:
+        """Probability the player plays zero minutes."""
+        if self.p_playing_any is not None:
+            return float(min(1.0, max(0.0, 1.0 - self.p_playing_any)))
+        # Conservative fallback for manually constructed results.
+        return float(min(1.0, max(0.0, 1.0 - max(self.p_playing_60, self.p_playing_90))))
 
 
-# --------------------------------------------------------------------------- #
-# Minutes model
-# --------------------------------------------------------------------------- #
+def _sigmoid(z: np.ndarray | float) -> np.ndarray | float:
+    z_clipped = np.clip(z, -35.0, 35.0)
+    return 1.0 / (1.0 + np.exp(-z_clipped))
+
+
+def _fit_logistic(X: np.ndarray, y: np.ndarray, l2: float = 1.0) -> np.ndarray:
+    """Fit L2-regularized logistic regression with an intercept column.
+
+    ``X`` must already include the intercept column as column 0.
+    """
+    n, d = X.shape
+    positive = float(np.sum(y))
+    p0 = (positive + 0.5) / (n + 1.0)
+    w0 = np.zeros(d)
+    w0[0] = math.log(p0 / (1.0 - p0))
+
+    if positive == 0.0 or positive == n:
+        return w0
+
+    def objective(w: np.ndarray) -> float:
+        z = X @ w
+        loss = np.mean(np.logaddexp(0.0, z) - y * z)
+        return float(loss + 0.5 * l2 * np.sum(w[1:] ** 2) / max(n, 1))
+
+    def gradient(w: np.ndarray) -> np.ndarray:
+        z = X @ w
+        p = _sigmoid(z)
+        grad = (X.T @ (p - y)) / n
+        reg = np.zeros(d)
+        reg[1:] = l2 * w[1:] / max(n, 1)
+        return grad + reg
+
+    result = optimize.minimize(
+        objective,
+        w0,
+        jac=gradient,
+        method="L-BFGS-B",
+        options={"maxiter": 500},
+    )
+    if not result.success or not np.all(np.isfinite(result.x)):
+        return w0
+    return np.asarray(result.x, dtype=float)
+
+
+def _fit_ridge(X: np.ndarray, y: np.ndarray, l2: float = 1.0) -> np.ndarray:
+    """Fit ridge regression with unpenalized intercept (column 0)."""
+    d = X.shape[1]
+    penalty = np.eye(d) * l2
+    penalty[0, 0] = 0.0
+    try:
+        return np.linalg.solve(X.T @ X + penalty, X.T @ y)
+    except np.linalg.LinAlgError:
+        return np.linalg.lstsq(X.T @ X + penalty, X.T @ y, rcond=None)[0]
 
 
 class MinutesModel:
-    """Beta binomial + logistic model for player minutes prediction.
-
-    Model structure:
-    1. Beta distribution for minutes share of team total (based on form, role, position)
-    2. Logistic transformation to get P(>60) and P(>90)
-    3. Expected minutes = 90 * E[minutes share]
-
-    Features used:
-    - Form (recent points per game)
-    - xG / expected goals (attacking threat proxy)
-    - Position (GKP play longer on average; defenders vary)
-    - Fixture difficulty (easy -> more likely to play full game)
-    - Previous minutes (recent minutes played as share of 90)
-    - Start rate (how often player starts games)
-    """
+    """Minutes model combining beta share statistics with logistic thresholds."""
 
     def __init__(self, baseline: ExpectedPointsBaseline | None = None) -> None:
         self.baseline = baseline or ExpectedPointsBaseline()
@@ -103,186 +137,160 @@ class MinutesModel:
         self._alpha: float = BETA_ALPHA_PRIOR
         self._beta: float = BETA_BETA_PRIOR
         self._n_observations: int = 0
+        self._coef_any: np.ndarray | None = None
+        self._coef_60: np.ndarray | None = None
+        self._coef_90: np.ndarray | None = None
+        self._coef_minutes: np.ndarray | None = None
 
     # ------------------------------------------------------------------- #
     # Training
     # ------------------------------------------------------------------- #
 
-    def train(self, historical_data: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-        """Train the minutes model on historical player minutes data.
+    def _load_training_data_from_db(self) -> list[dict[str, Any]] | None:
+        """Load actual per-Gameweek rows from ``element_summary``.
 
-        Parameters:
-            historical_data: list of dicts from element_summary with minutes played
-                           and derived features. If None, attempts to load from
-                           SQLite db (simplified: uses available data).
-
-        Returns:
-            dict with training results:
-                - trained: whether model was successfully trained
-                - n_observations: number of player-GW used
-                - model_name: name of model
-                - baseline_alpha, baseline_beta: beta distribution parameters
-                - feature_means, feature_stds: for future normalization
-                - detail: human-readable summary
+        Only actual historical rows are returned; lagged features are built in
+        ``train()`` so no same-Gameweek outcome is used as a feature.
         """
-        # Gather data if not provided
+        settings = load_settings()
+        db_path = settings.cache_dir / "fpl_history.db"
+        if not db_path.exists():
+            return None
+        try:
+            conn = sqlite3.connect(str(db_path))
+            try:
+                tables = {
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+                if "element_summary" not in tables:
+                    return None
+                cols = {
+                    row[1]
+                    for row in conn.execute("PRAGMA table_info(element_summary)").fetchall()
+                }
+                if not {"player_id", "gw", "minutes"}.issubset(cols):
+                    return None
+                select_cols = ["player_id", "gw", "minutes"]
+                optional = [
+                    "total_points",
+                    "expected_goals",
+                    "element_type",
+                    "fixture_difficulty",
+                ]
+                for col in optional:
+                    if col in cols:
+                        select_cols.append(col)
+                query = (
+                    f"SELECT {', '.join(select_cols)} FROM element_summary "
+                    "WHERE minutes IS NOT NULL ORDER BY player_id, gw"
+                )
+                result = conn.execute(query).fetchall()
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            return None
+
+        rows: list[dict[str, Any]] = []
+        for raw in result:
+            row = dict(zip(select_cols, raw))
+            rows.append(
+                {
+                    "player_id": row.get("player_id"),
+                    "gw": row.get("gw"),
+                    "minutes": row.get("minutes"),
+                    "total_points": row.get("total_points") or 0,
+                    "expected_goals": row.get("expected_goals") or 0.0,
+                    "element_type": row.get("element_type") or 3,
+                    "fixture_difficulty": row.get("fixture_difficulty") or 3.0,
+                }
+            )
+        return rows
+
+    @staticmethod
+    def _prepare_lagged_rows(historical_data: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Build strictly lagged feature rows from chronological actuals."""
+        prepared: list[dict[str, Any]] = []
+        by_player: dict[Any, list[tuple[int, int, dict[str, Any]]]] = {}
+        for idx, row in enumerate(historical_data):
+            if not isinstance(row, dict):
+                continue
+            if row.get("minutes") is None:
+                continue
+            try:
+                minutes = float(row.get("minutes"))
+                pos = int(row.get("element_type", row.get("position", 3)) or 3)
+            except (TypeError, ValueError):
+                continue
+            if pos not in (1, 2, 3, 4):
+                pos = 3
+            gw_raw = row.get("gw")
+            try:
+                gw_order = int(gw_raw) if gw_raw is not None else idx
+            except (TypeError, ValueError):
+                gw_order = idx
+            pid = row.get("player_id", f"anon_{idx}")
+            entry = {
+                "player_id": pid,
+                "gw": gw_order,
+                "minutes": min(90.0, max(0.0, minutes)),
+                "total_points": float(row.get("total_points", row.get("points", 0.0)) or 0.0),
+                "expected_goals": float(
+                    row.get("expected_goals", row.get("xg", 0.0)) or 0.0
+                ),
+                "element_type": pos,
+                "fixture_difficulty": float(row.get("fixture_difficulty", 3.0) or 3.0),
+                "_order": idx,
+            }
+            by_player.setdefault(pid, []).append((gw_order, idx, entry))
+
+        for entries in by_player.values():
+            entries.sort(key=lambda item: (item[0], item[1]))
+            prev_minutes: list[float] = []
+            prev_points: list[float] = []
+            prev_xg: list[float] = []
+            for _gw, _idx, entry in entries:
+                opm = float(np.mean(prev_minutes)) if prev_minutes else 0.0
+                ppg = float(np.mean(prev_points)) if prev_points else 0.0
+                pxg = float(np.mean(prev_xg)) if prev_xg else 0.0
+                prepared.append(
+                    {
+                        "minutes": entry["minutes"],
+                        "previous_minutes": opm,
+                        "form": ppg,
+                        "xg": pxg,
+                        "position": float(entry["element_type"]),
+                        "fixture_difficulty": entry["fixture_difficulty"],
+                    }
+                )
+                # Only after creating the current row do we add its outcome to history.
+                prev_minutes = (prev_minutes + [entry["minutes"]])[-5:]
+                prev_points = (prev_points + [entry["total_points"]])[-5:]
+                prev_xg = (prev_xg + [entry["expected_goals"]])[-5:]
+        return prepared
+
+    @staticmethod
+    def _safe_corr(a: list[float], b: list[float]) -> float:
+        if len(a) < 2 or len(b) < 2:
+            return 0.0
+        arr_a = np.asarray(a, dtype=float)
+        arr_b = np.asarray(b, dtype=float)
+        if np.std(arr_a) <= 1e-12 or np.std(arr_b) <= 1e-12:
+            return 0.0
+        value = float(np.corrcoef(arr_a, arr_b)[0, 1])
+        return value if math.isfinite(value) else 0.0
+
+    def train(self, historical_data: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        """Train the minutes model from chronological historical actuals."""
         if historical_data is None:
             historical_data = self._load_training_data_from_db()
-            if historical_data is None:
-                historical_data = []
 
-        n_obs = len(historical_data)
-        print(f"[minutes_model] Loading {n_obs} observations for training")
-
-        if n_obs < MIN_DATA_FOR_ML:
-            print(
-                f"[minutes_model] Insufficient data: {n_obs} < {MIN_DATA_FOR_ML}; "
-                "using priors only, no ML enhancement"
-            )
-
-        # Extract features and targets
-        forms: list[float] = []
-        xg_values: list[float] = []
-        positions: list[int] = []  # 1=GKP, 2=DEF, 3=MID, 4=FWD
-        previous_minutes: list[float] = []
-        total_minutes: list[float] = []  # actual minutes played
-        team_difficulties: list[float] = []  # opponent difficulty rating
-
-        for row in historical_data:
-            # Form (points per game)
-            form = row.get("form") or row.get("obs_form") or 0.0
-            forms.append(float(form) if form is not None else 0.0)
-
-            # xG (estimated)
-            xg = row.get("est_xg") or row.get("expected_goals") or 0.0
-            xg_values.append(float(xg) if xg is not None else 0.0)
-
-            # Position
-            pos = row.get("obs_element_type") or row.get("element_type") or 1
-            try:
-                positions.append(int(pos))
-            except (ValueError, TypeError):
-                positions.append(1)  # default to GKP
-
-            # Previous minutes (actual minutes played in that GW)
-            prev_min = row.get("obs_minutes") or row.get("minutes") or 0
-            try:
-                previous_minutes.append(float(prev_min) if prev_min is not None else 0.0)
-            except (ValueError, TypeError):
-                previous_minutes.append(0.0)
-
-            # Actual minutes played (target)
-            actual_min = row.get("obs_minutes") or row.get("minutes") or 0
-            try:
-                total_minutes.append(float(actual_min) if actual_min is not None else 0.0)
-            except (ValueError, TypeError):
-                total_minutes.append(0.0)
-
-            # Fixture difficulty (from context; simplified: use opponent form)
-            # In production: would load from fixture difficulty model
-            team_difficulties.append(3.0)  # default: medium difficulty
-
-        # Compute means/stds for normalization
-        n = len(forms)
-        if n > 0:
-            f_mean = sum(forms) / n
-            x_mean = sum(xg_values) / n
-            p_mean = sum(previous_minutes) / n
-            t_mean = sum(total_minutes) / n  # mean actual minutes
-
-            self._feature_means = {
-                "form": f_mean,
-                "xg": x_mean,
-                "previous_minutes": p_mean,
-                "actual_minutes": t_mean,
-            }
-            self._feature_stds = {
-                "form": max(stats.tstd(forms), 1e-6),
-                "xg": max(stats.tstd(xg_values), 1e-6),
-                "previous_minutes": max(stats.tstd(previous_minutes), 1e-6),
-                "actual_minutes": max(stats.tstd(total_minutes), 1e-6),
-            }
-
-            # Beta parameters from minutes share distribution
-            # minutes share = actual_minutes / 90 (capped at 1.0)
-            shares = [min(m / 90.0, 1.0) for m in total_minutes]
-            # Simplified beta estimation: method of moments
-            share_mean = sum(shares) / n if n > 0 else BETA_ALPHA_PRIOR / (BETA_ALPHA_PRIOR + BETA_BETA_PRIOR)
-            share_var = sum((s - share_mean) ** 2 for s in shares) / n if n > 0 else 0.0
-
-            # Beta distribution: mean = alpha / (alpha + beta), var = alpha*beta / ((alpha+beta)^2 * (alpha+beta+1))
-            # Solving for alpha, beta:
-            if abs(share_var) > 1e-10 and 0 < share_var < 0.25:
-                # Method of moments
-                alpha_mom = share_mean * ((share_mean * (1 - share_var) / share_var) - 1)
-                beta_mom = (1 - share_mean) * ((share_mean * (1 - share_var) / share_var) - 1)
-                # Ensure positive
-                alpha = max(alpha_mom, BETA_ALPHA_PRIOR)
-                beta = max(beta_mom, BETA_BETA_PRIOR)
-            else:
-                alpha = BETA_ALPHA_PRIOR
-                beta = BETA_BETA_PRIOR
-
-            # Logistic regression coefficients for P(>60) and P(>90)
-            # Simple approach: use form and xG as predictors
-            # P(>60) = 1 / (1 + exp(-(b0 + b1*form + b2*xg + b3*position)))
-            # We'll estimate coefficients from the data using simple correlation
-
-            # Compute P(>60) and P(>90) empirically from data
-            n_gt_60 = sum(1 for m in total_minutes if m > 60)
-            n_gt_90 = sum(1 for m in total_minutes if m > 90)
-
-            p_gt_60_empirical = n_gt_60 / n if n > 0 else BETA_ALPHA_PRIOR / (BETA_ALPHA_PRIOR + BETA_BETA_PRIOR)
-            p_gt_90_empirical = n_gt_90 / n if n > 0 else 0.0
-
-            # Store simple coefficients (logit of empirical probabilities as intercept)
-            # In production: would use proper logistic regression
-            logit_60 = stats.norm.sf(0)  # placeholder; proper calc below
-            logit_90 = stats.norm.sf(0)  # placeholder
-
-            # Compute proper logit values
-            # logit(p) = ln(p / (1-p))
-            if 0 < p_gt_60_empirical < 1:
-                logit_60 = np.log(p_gt_60_empirical / (1 - p_gt_60_empirical))
-            else:
-                logit_60 = 0.0
-
-            if 0 < p_gt_90_empirical < 1:
-                logit_90 = np.log(p_gt_90_empirical / (1 - p_gt_90_empirical))
-            else:
-                logit_90 = 0.0
-
-            # Simple coefficient estimation (just intercept for now)
-            # In production: would design feature matrix and use least squares
-            intercept_60 = logit_60
-            intercept_90 = logit_90
-
-            # Form and xG contributions (empirical adjustments)
-            # Players with above-average form more likely to play full game
-            form_correlation = np.corrcoef(forms, [1 if m > 60 else 0 for m in total_minutes])[0, 1] if n > 1 else 0.0
-            xg_correlation = np.corrcoef(xg_values, [1 if m > 60 else 0 for m in total_minutes])[0, 1] if n > 1 else 0.0
-
-            self._trained = True
-            self._n_observations = n_obs
-
-            result = {
-                "trained": self._trained,
-                "n_observations": n_obs,
-                "model_name": self.model_name,
-                "baseline_alpha": round(alpha, 3),
-                "baseline_beta": round(beta, 3),
-                "feature_means": {k: round(v, 4) for k, v in self._feature_means.items()},
-                "feature_stds": {k: round(v, 4) for k, v in self._feature_stds.items()},
-                "empirical_p_gt_60": round(p_gt_60_empirical, 3),
-                "empirical_p_gt_90": round(p_gt_90_empirical, 3),
-                "form_correlation": round(float(form_correlation), 3) if form_correlation is not None else 0.0,
-                "xg_correlation": round(float(xg_correlation), 3) if xg_correlation is not None else 0.0,
-                "detail": f"Trained on {n_obs} observations; beta(alpha={alpha:.2f}, beta={beta:.2f}); "
-                          f"P(>60)={p_gt_60_empirical:.2f}, P(>90)={p_gt_90_empirical:.2f}",
-            }
-        else:
-            # No data available - return default priors
-            result = {
+        if not historical_data:
+            self._trained = False
+            self._n_observations = 0
+            return {
                 "trained": False,
                 "n_observations": 0,
                 "model_name": self.model_name,
@@ -290,273 +298,258 @@ class MinutesModel:
                 "baseline_beta": round(BETA_BETA_PRIOR, 3),
                 "feature_means": {},
                 "feature_stds": {},
-                "empirical_p_gt_60": round(BETA_ALPHA_PRIOR / (BETA_ALPHA_PRIOR + BETA_BETA_PRIOR), 3),
+                "empirical_p_gt_60": round(
+                    BETA_ALPHA_PRIOR / (BETA_ALPHA_PRIOR + BETA_BETA_PRIOR), 3
+                ),
                 "empirical_p_gt_90": 0.0,
                 "form_correlation": 0.0,
                 "xg_correlation": 0.0,
-                "detail": "No training data available; using priors only",
+                "detail": "No training data available; using prior only",
             }
 
-        self._trained = result.get("trained", False)
-        return result
+        rows = self._prepare_lagged_rows(historical_data)
+        n_obs = len(rows)
+        if n_obs == 0:
+            self._trained = False
+            self._n_observations = 0
+            return {
+                "trained": False,
+                "n_observations": 0,
+                "model_name": self.model_name,
+                "baseline_alpha": round(BETA_ALPHA_PRIOR, 3),
+                "baseline_beta": round(BETA_BETA_PRIOR, 3),
+                "feature_means": {},
+                "feature_stds": {},
+                "empirical_p_gt_60": 0.5,
+                "empirical_p_gt_90": 0.0,
+                "form_correlation": 0.0,
+                "xg_correlation": 0.0,
+                "detail": "No valid rows after filtering; using prior only",
+            }
+
+        feature_matrix = np.asarray(
+            [[r[name] for name in FEATURE_NAMES] for r in rows], dtype=float
+        )
+        minutes = np.asarray([r["minutes"] for r in rows], dtype=float)
+
+        means = feature_matrix.mean(axis=0)
+        stds = feature_matrix.std(axis=0)
+        stds = np.where(stds < 1e-6, 1.0, stds)
+        Z = (feature_matrix - means) / stds
+        X = np.column_stack([np.ones(n_obs), Z])
+
+        y_any = (minutes > 0).astype(float)
+        y60 = (minutes >= 60).astype(float)
+        y90 = (minutes >= 90).astype(float)
+
+        self._coef_any = _fit_logistic(X, y_any)
+        self._coef_60 = _fit_logistic(X, y60)
+        self._coef_90 = _fit_logistic(X, y90)
+        self._coef_minutes = _fit_ridge(X, minutes, l2=1.0)
+
+        self._feature_means = {name: float(v) for name, v in zip(FEATURE_NAMES, means)}
+        self._feature_stds = {name: float(v) for name, v in zip(FEATURE_NAMES, stds)}
+        self._feature_means["actual_minutes"] = float(minutes.mean())
+        self._feature_stds["actual_minutes"] = float(max(stats.tstd(minutes), 1e-6))
+
+        # Beta parameters from minutes share via method of moments.
+        shares = minutes / 90.0
+        share_mean = float(shares.mean())
+        share_var = float(shares.var())
+        if 1e-10 < share_var < 0.25:
+            common = (share_mean * (1.0 - share_mean) / share_var) - 1.0
+            alpha_mom = share_mean * common
+            beta_mom = (1.0 - share_mean) * common
+            alpha = max(alpha_mom, BETA_ALPHA_PRIOR)
+            beta = max(beta_mom, BETA_BETA_PRIOR)
+        else:
+            alpha, beta = BETA_ALPHA_PRIOR, BETA_BETA_PRIOR
+        self._alpha = float(alpha)
+        self._beta = float(beta)
+        self._n_observations = n_obs
+        self._trained = True
+
+        p60_emp = float(y60.mean())
+        p90_emp = float(y90.mean())
+        forms = [r["form"] for r in rows]
+        xgs = [r["xg"] for r in rows]
+        correlations = {
+            "form": self._safe_corr(forms, y60.tolist()),
+            "xg": self._safe_corr(xgs, y60.tolist()),
+        }
+
+        return {
+            "trained": True,
+            "n_observations": n_obs,
+            "model_name": self.model_name,
+            "baseline_alpha": round(self._alpha, 3),
+            "baseline_beta": round(self._beta, 3),
+            "feature_means": {k: round(v, 4) for k, v in self._feature_means.items()},
+            "feature_stds": {k: round(v, 4) for k, v in self._feature_stds.items()},
+            "empirical_p_gt_60": round(p60_emp, 3),
+            "empirical_p_gt_90": round(p90_emp, 3),
+            "empirical_p_playing_any": round(float(y_any.mean()), 3),
+            "form_correlation": round(correlations["form"], 3),
+            "xg_correlation": round(correlations["xg"], 3),
+            "detail": (
+                f"Trained on {n_obs} lagged observations; "
+                f"beta(alpha={self._alpha:.2f}, beta={self._beta:.2f}); "
+                f"P(>=60)={p60_emp:.2f}, P(>=90)={p90_emp:.2f}"
+            ),
+        }
 
     # ------------------------------------------------------------------- #
-    # Data loading from SQLite (simplified)
-    # ------------------------------------------------------------------- #
-
-    def _load_training_data_from_db(self) -> list[dict[str, Any]] | None:
-        """Load minutes training data from SQLite db.
-
-        Returns list of dicts with: form, xg, position, previous_minutes,
-        actual_minutes. Simplified: reads from element_summary table.
-        """
-        import sqlite3
-        from .config import load_settings
-
-        settings = load_settings()
-        db_path = settings.cache_dir / "fpl_history.db"
-
-        if not db_path.exists():
-            print(f"[minutes_model] DB not found: {db_path}")
-            return None
-
-        try:
-            conn = sqlite3.connect(str(db_path))
-            # Query element_summary for data we need
-            rows = conn.execute(
-                """SELECT player_id, gw, ep_next, expected_goals, 
-                          form, minutes, 
-                          CASE WHEN element_type = 1 THEN 1 WHEN element_type = 2 THEN 2
-                               WHEN element_type = 3 THEN 3 ELSE 4 END as position
-                   FROM element_summary
-                   WHERE minutes IS NOT NULL"""
-            ).fetchall()
-
-            historical = []
-            for row in rows:
-                player_id, gw, ep_next, xg, form_val, minutes_val, position = row
-                # Form: use points_per_game if available, else points per game estimate
-                form_val = form_val if form_val is not None else 0.0
-                minutes_val = minutes_val if minutes_val is not None else 0.0
-                position = position if position else 3  # default MID
-
-                historical.append({
-                    "player_id": player_id,
-                    "form": form_val,
-                    "xg": float(xg) if xg is not None else 0.0,
-                    "position": position,
-                    "previous_minutes": float(minutes_val),
-                    "actual_minutes": float(minutes_val),
-                })
-
-            conn.close()
-            return historical
-        except Exception as exc:
-            print(f"[minutes_model] Error loading from DB: {exc}")
-            return None
-
-    # ------------------------------------------------------------------- #
-    # Prediction: compute minutes probabilities
+    # Prediction
     # ------------------------------------------------------------------- #
 
     def predict(
         self,
         form: float,
         xg: float,
-        position: int,  # 1=GKP, 2=DEF, 3=MID, 4=FWD
+        position: int,
         previous_minutes: float = 0.0,
-        fixture_difficulty: float = 3.0,  # 1=easy, 5=hard
+        fixture_difficulty: float = 3.0,
+        player_id: int = 0,
     ) -> MinutesResult:
-        """Predict minutes played probabilities for a player.
+        """Predict minutes probabilities for one player.
 
-        Parameters:
-            form: player's form (points per game or derived score)
-            xg: expected goals (or est_xg) for the player
-            position: FPL position code (1=GKP, 2=DEF, 3=MID, 4=FWD)
-            previous_minutes: average minutes played in recent games
-            fixture_difficulty: 1 (easy) to 5 (hard)
-
-        Returns:
-            MinutesResult with probabilities and expected minutes.
+        All probability outputs are in [0, 1]. When the model is untrained,
+        an uninformative Beta(1, 1) / 50% availability prior is returned with
+        low confidence.
         """
-        # Validate model is trained; if not, use priors
-        if not self._trained:
-            # Use prior-based prediction
-            prior_alpha = BETA_ALPHA_PRIOR
-            prior_beta = BETA_BETA_PRIOR
-            prior_share = prior_alpha / (prior_alpha + prior_beta)
-            prior_expected = 90.0 * prior_share
-            prior_p_60 = prior_share  # simplified: share > 60/90 approx
-            prior_p_90 = 0.0  # simplified
-            prior_confidence = 0.1  # low confidence with priors only
-        else:
-            # Normalize features using stored means/stds
-            form_norm = (form - self._feature_means.get("form", 0.0)) / max(
-                self._feature_stds.get("form", 1e-6), 1e-6
+        pos = int(position) if int(position) in (1, 2, 3, 4) else 3
+        fixture = min(5.0, max(1.0, float(fixture_difficulty)))
+        form_val = max(0.0, float(form))
+        xg_val = max(0.0, float(xg))
+        prev_val = min(90.0, max(0.0, float(previous_minutes)))
+
+        if not self._trained or self._coef_60 is None:
+            share = BETA_ALPHA_PRIOR / (BETA_ALPHA_PRIOR + BETA_BETA_PRIOR)
+            expected_minutes = 90.0 * share
+            p_any = 0.5
+            p60 = float(stats.beta.sf(60.0 / 90.0, BETA_ALPHA_PRIOR, BETA_BETA_PRIOR))
+            return MinutesResult(
+                player_id=player_id,
+                p_playing_60=round(p60, 3),
+                p_playing_90=0.0,
+                p_full_match=0.0,
+                expected_minutes=round(expected_minutes, 1),
+                confidence=0.1,
+                model_name="prior_beta_uniform",
+                data_points=0,
+                form_contribution=0.0,
+                xg_contribution=0.0,
+                p_playing_any=p_any,
             )
-            xg_norm = (xg - self._feature_means.get("xg", 0.0)) / max(
-                self._feature_stds.get("xg", 1e-6), 1e-6
-            )
-            prev_norm = (previous_minutes - self._feature_means.get("previous_minutes", 0.0)) / max(
-                self._feature_stds.get("previous_minutes", 1e-6), 1e-6
-            )
 
-            # Beta distribution parameters adjusted by features
-            # Base alpha/beta from training, adjusted by form and xG
-            alpha_adj = self._alpha + form_norm * 2.0 + xg_norm * 1.5
-            beta_adj = self._beta - form_norm * 2.0 - xg_norm * 1.5 + fixture_difficulty * 0.5
+        raw = {
+            "previous_minutes": prev_val,
+            "form": form_val,
+            "xg": xg_val,
+            "position": float(pos),
+            "fixture_difficulty": fixture,
+        }
+        z = np.asarray(
+            [
+                (raw[name] - self._feature_means[name]) / self._feature_stds[name]
+                for name in FEATURE_NAMES
+            ],
+            dtype=float,
+        )
+        design = np.concatenate([[1.0], z])
 
-            # Ensure positive
-            alpha_adj = max(alpha_adj, BETA_ALPHA_PRIOR)
-            beta_adj = max(beta_adj, BETA_BETA_PRIOR)
+        p_any = float(_sigmoid(float(design @ self._coef_any)))
+        p60 = float(_sigmoid(float(design @ self._coef_60)))
+        p90 = float(_sigmoid(float(design @ self._coef_90)))
+        expected_minutes = float(design @ self._coef_minutes)
 
-            # Beta-distributed minutes share
-            share_mean = alpha_adj / (alpha_adj + beta_adj)
-            share_var = (alpha_adj * beta_adj) / ((alpha_adj + beta_adj) ** 2 * (alpha_adj + beta_adj + 1))
+        expected_minutes = min(90.0, max(0.0, expected_minutes))
+        p90 = min(1.0, max(0.0, p90))
+        p60 = min(1.0, max(p90, p60))
+        p_any = min(1.0, max(p60, p_any))
 
-            # Expected minutes
-            expected_minutes = 90.0 * share_mean
+        form_idx = 0 if FEATURE_NAMES[0] == "form" else FEATURE_NAMES.index("form")
+        xg_idx = FEATURE_NAMES.index("xg")
+        form_contribution = float(self._coef_60[1 + form_idx] * z[form_idx])
+        xg_contribution = float(self._coef_60[1 + xg_idx] * z[xg_idx])
 
-            # Probability of playing >60 mins: integral of beta distribution from 60/90 to 1
-            # = P(share > 60/90) = 1 - CDF_beta(60/90)
-            threshold_60 = 60.0 / 90.0  # 0.667
-            try:
-                p_playing_60 = 1 - stats.beta.cdf(threshold_60, alpha_adj, beta_adj)
-                # Clamp to [0, 1]
-                p_playing_60 = max(0.0, min(1.0, p_playing_60))
-            except Exception:
-                p_playing_60 = share_mean  # fallback
+        n_obs = self._n_observations
+        confidence = min(0.95, max(0.1, 0.1 + 0.85 * min(1.0, n_obs / float(MIN_DATA_FOR_ML))))
 
-            # Probability of playing >90 mins (full match)
-            threshold_90 = 1.0  # share > 1 is impossible, but we want P(minutes == 90 approx)
-            # Actually P(>90) ≈ P(share is very close to 1)
-            # Use the beta CDF at a high threshold
-            threshold_90_val = 0.95  # 95% of 90 mins
-            try:
-                p_playing_90 = 1 - stats.beta.cdf(threshold_90_val, alpha_adj, beta_adj)
-                p_playing_90 = max(0.0, min(1.0, p_playing_90))
-            except Exception:
-                p_playing_90 = 0.0
-
-            # Empirical adjustments using logistic regression intercepts
-            # (from training data correlations)
-            form_contribution = self._feature_means.get("form", 0.0)
-            xg_contribution = self._feature_means.get("xg", 0.0)
-
-            # Confidence based on how many observations we have
-            n_obs = self._n_observations if self._trained else 0
-            confidence = min(1.0, n_obs / 500.0) if n_obs else 0.1
-
-        # Build result
-        result = MinutesResult(
-            player_id=0,  # will be set by caller
-            p_playing_60=round(float(p_playing_60), 3),
-            p_playing_90=round(float(p_playing_90), 3),
-            p_full_match=round(float(min(max(0, prior_share - prior_p_60), 1.0)), 3) if not self._trained else round(float(share_mean - p_playing_60), 3),
-            expected_minutes=round(float(expected_minutes), 1),
-            confidence=round(float(confidence), 2),
+        return MinutesResult(
+            player_id=player_id,
+            p_playing_60=round(p60, 3),
+            p_playing_90=round(p90, 3),
+            p_full_match=round(p90, 3),
+            expected_minutes=round(expected_minutes, 1),
+            confidence=round(confidence, 2),
             model_name=self.model_name,
-            data_points=self._n_observations if self._trained else 0,
-            form_contribution=round(float(form_contribution), 3),
-            xg_contribution=round(float(xg_contribution), 3),
+            data_points=n_obs,
+            form_contribution=round(form_contribution, 3),
+            xg_contribution=round(xg_contribution, 3),
+            p_playing_any=round(p_any, 3),
         )
 
-        # Set player_id from context if provided (not stored in model state)
-        # This is a limitation; in production would track per-player state
+    def predict_from_players_view(self, player_view: dict[str, Any]) -> MinutesResult:
+        """Predict minutes from a player_intelligence.build_player_view dict."""
+        if not isinstance(player_view, dict):
+            return self.predict(form=0.0, xg=0.0, position=3)
+        obs = player_view.get("observed", {}) or {}
+        est = player_view.get("estimated", {}) or {}
 
-        return result
+        form = float(obs.get("form") or 0.0)
+        xg = float(est.get("xg") or est.get("xg90") or 0.0)
 
-    # ------------------------------------------------------------------- #
-    # Convenience: predict from player intelligence output
-    # ------------------------------------------------------------------- #
+        pos_raw = player_view.get("position") or obs.get("position")
+        pos_map = {"GKP": 1, "DEF": 2, "MID": 3, "FWD": 4}
+        if isinstance(pos_raw, str):
+            position = pos_map.get(pos_raw.upper(), 3)
+        elif isinstance(pos_raw, (int, float)) and int(pos_raw) in (1, 2, 3, 4):
+            position = int(pos_raw)
+        else:
+            position = 3
 
-    def predict_from_players_view(
-        self,
-        player_view: dict[str, Any],
-    ) -> MinutesResult:
-        """Predict minutes from a player_view dict (from player_intelligence.py).
+        if obs.get("recent_minutes") is not None:
+            prev_min = float(obs["recent_minutes"])
+        else:
+            minutes_total = float(obs.get("minutes") or 0.0)
+            starts = float(obs.get("starts") or 0.0)
+            if starts > 0:
+                prev_min = minutes_total / starts
+            elif 0.0 <= minutes_total <= 90.0:
+                prev_min = minutes_total
+            else:
+                prev_min = 0.0
 
-        Extracts form, xG, position from the labeled player view and runs prediction.
-
-        Parameters:
-            player_view: dict from build_player_view() or similar
-
-        Returns:
-            MinutesResult with all fields populated.
-        """
-        # Extract observed form
-        obs = player_view.get("observed", {})
-        form = obs.get("form") or 0.0
-
-        # Extract estimated xG
-        est = player_view.get("estimated", {})
-        xg = est.get("xg") or est.get("xg90") or 0.0
-
-        # Position from observed
-        pos_str = obs.get("position") or "?"
-        position = 3  # default MID
-        if pos_str and isinstance(pos_str, str):
-            POS_MAP = {"GKP": 1, "DEF": 2, "MID": 3, "FWD": 4}
-            position = POS_MAP.get(pos_str.upper(), 3)
-
-        # Previous minutes from observed
-        prev_min = obs.get("minutes") or 0.0
-
+        fixture = float(player_view.get("fixture_difficulty", 3.0) or 3.0)
         return self.predict(
             form=form,
             xg=xg,
             position=position,
             previous_minutes=prev_min,
-            fixture_difficulty=3.0,  # default medium
+            fixture_difficulty=fixture,
+            player_id=int(player_view.get("id") or 0),
         )
 
 
-# --------------------------------------------------------------------------- #
-# Convenience CLI when run directly
-# --------------------------------------------------------------------------- #
-
 if __name__ == "__main__":
     import sys
-    from pathlib import Path
 
-    settings = None  # would load from config in full app
-    baseline = None  # ExpectedPointsBaseline(settings) if needed
-    model = MinutesModel(baseline)
-
+    model = MinutesModel()
     if len(sys.argv) < 2:
-        print("Usage: python -m fpl_super_agent.minutes_model <command> [args]")
-        print("Commands: train, predict [form] [xg] [position] [prev_min]")
+        print("Usage: python -m fpl_super_agent.minutes_model <train|predict>")
         sys.exit(1)
-
-    cmd = sys.argv[1]
-    try:
-        if cmd == "train":
-            result = model.train()
-            print(f"\nTraining result:")
-            for k, v in result.items():
-                print(f"  {k}: {v}")
-
-        elif cmd == "predict":
-            form = float(sys.argv[2]) if len(sys.argv) > 2 else 2.5
-            xg = float(sys.argv[3]) if len(sys.argv) > 3 else 0.2
-            pos_str = sys.argv[4].upper() if len(sys.argv) > 4 else "MID"
-            POS_MAP = {"GKP": 1, "DEF": 2, "MID": 3, "FWD": 4}
-            position = POS_MAP.get(pos_str, 3)
-            prev_min = float(sys.argv[5]) if len(sys.argv) > 5 else 45.0
-
-            result = model.predict(form=form, xg=xg, position=position, previous_minutes=prev_min)
-            print(f"\nMinutes prediction:")
-            print(f"  P(>60): {result.p_playing_60}")
-            print(f"  P(>90): {result.p_playing_90}")
-            print(f"  E[min]: {result.expected_minutes}")
-            print(f"  Confidence: {result.confidence}")
-            print(f"  Model: {result.model_name}")
-            print(f"  Data points: {result.data_points}")
-            print(f"  Form contribution: {result.form_contribution}")
-            print(f"  xG contribution: {result.xg_contribution}")
-
-        else:
-            print(f"Unknown command: {cmd}")
-    except ValueError as e:
-        print(f"Error: {e}")
-        print("Usage: python -m fpl_super_agent.minutes_model predict <form> <xg> <position> <prev_min>")
+    if sys.argv[1] == "train":
+        result = model.train()
+        for k, v in result.items():
+            print(f"  {k}: {v}")
+    elif sys.argv[1] == "predict":
+        form = float(sys.argv[2]) if len(sys.argv) > 2 else 2.5
+        xg = float(sys.argv[3]) if len(sys.argv) > 3 else 0.2
+        pos_str = sys.argv[4].upper() if len(sys.argv) > 4 else "MID"
+        pos = {"GKP": 1, "DEF": 2, "MID": 3, "FWD": 4}.get(pos_str, 3)
+        prev = float(sys.argv[5]) if len(sys.argv) > 5 else 45.0
+        res = model.predict(form=form, xg=xg, position=pos, previous_minutes=prev)
+        print(res)
+    else:
+        print("Unknown command")
