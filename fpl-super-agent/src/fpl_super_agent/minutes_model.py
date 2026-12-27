@@ -29,7 +29,6 @@ from typing import Any
 import numpy as np
 from scipy import optimize, stats
 
-from .config import load_settings
 from .expected_points import ExpectedPointsBaseline
 
 # Minimum data points required before considering LightGBM/ML enhancement
@@ -152,8 +151,7 @@ class MinutesModel:
         Only actual historical rows are returned; lagged features are built in
         ``train()`` so no same-Gameweek outcome is used as a feature.
         """
-        settings = load_settings()
-        db_path = settings.cache_dir / "fpl_history.db"
+        db_path = Path(self.baseline.db_path)
         if not db_path.exists():
             return None
         try:
@@ -251,7 +249,25 @@ class MinutesModel:
             prev_minutes: list[float] = []
             prev_points: list[float] = []
             prev_xg: list[float] = []
-            for _gw, _idx, entry in entries:
+            pending_minutes: list[float] = []
+            pending_points: list[float] = []
+            pending_xg: list[float] = []
+            current_gw: int | None = None
+            for gw_order, _idx, entry in entries:
+                if current_gw is None:
+                    current_gw = gw_order
+                elif gw_order != current_gw:
+                    # Commit every outcome from the previous Gameweek only after
+                    # all rows for that Gameweek have been featurised. This keeps
+                    # features strictly lagged even if duplicate rows exist for a
+                    # player-Gameweek.
+                    prev_minutes = (prev_minutes + pending_minutes)[-5:]
+                    prev_points = (prev_points + pending_points)[-5:]
+                    prev_xg = (prev_xg + pending_xg)[-5:]
+                    pending_minutes = []
+                    pending_points = []
+                    pending_xg = []
+                    current_gw = gw_order
                 opm = float(np.mean(prev_minutes)) if prev_minutes else 0.0
                 ppg = float(np.mean(prev_points)) if prev_points else 0.0
                 pxg = float(np.mean(prev_xg)) if prev_xg else 0.0
@@ -265,10 +281,10 @@ class MinutesModel:
                         "fixture_difficulty": entry["fixture_difficulty"],
                     }
                 )
-                # Only after creating the current row do we add its outcome to history.
-                prev_minutes = (prev_minutes + [entry["minutes"]])[-5:]
-                prev_points = (prev_points + [entry["total_points"]])[-5:]
-                prev_xg = (prev_xg + [entry["expected_goals"]])[-5:]
+                # Outcomes are staged until the next (strictly later) Gameweek.
+                pending_minutes.append(entry["minutes"])
+                pending_points.append(entry["total_points"])
+                pending_xg.append(entry["expected_goals"])
         return prepared
 
     @staticmethod
@@ -287,6 +303,9 @@ class MinutesModel:
         if historical_data is None:
             historical_data = self._load_training_data_from_db()
 
+        prior_p_gt_60 = float(
+            stats.beta.sf(60.0 / 90.0, BETA_ALPHA_PRIOR, BETA_BETA_PRIOR)
+        )
         if not historical_data:
             self._trained = False
             self._n_observations = 0
@@ -298,9 +317,7 @@ class MinutesModel:
                 "baseline_beta": round(BETA_BETA_PRIOR, 3),
                 "feature_means": {},
                 "feature_stds": {},
-                "empirical_p_gt_60": round(
-                    BETA_ALPHA_PRIOR / (BETA_ALPHA_PRIOR + BETA_BETA_PRIOR), 3
-                ),
+                "empirical_p_gt_60": round(prior_p_gt_60, 3),
                 "empirical_p_gt_90": 0.0,
                 "form_correlation": 0.0,
                 "xg_correlation": 0.0,
@@ -320,7 +337,7 @@ class MinutesModel:
                 "baseline_beta": round(BETA_BETA_PRIOR, 3),
                 "feature_means": {},
                 "feature_stds": {},
-                "empirical_p_gt_60": 0.5,
+                "empirical_p_gt_60": round(prior_p_gt_60, 3),
                 "empirical_p_gt_90": 0.0,
                 "form_correlation": 0.0,
                 "xg_correlation": 0.0,
