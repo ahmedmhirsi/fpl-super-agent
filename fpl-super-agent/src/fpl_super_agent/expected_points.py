@@ -1,57 +1,47 @@
-"""Expected-points statistical baseline: calibration of FPL's ep against historical actuals.
+"""Expected-points statistical baseline calibrated against historical actuals.
 
 Responsibilities:
-- Load historical element-summary data from SQLite (populated by data_loader)
-- Calibrate FPL's ep_next/ep_this against actual total_points per Gameweek
-- Compute simple baselines: MAE, calibration intercept/slope
-- Provide predicted expected points as weighted average of FPL ep and historical mean
-- Store baseline parameters in SQLite for future model building
-- Simple baseline before adding ML models (scikit-learn/LightGBM)
+- Load historical actual results and *pre-deadline* snapshots from SQLite.
+- Calibrate FPL's pre-deadline ``ep`` against actual points using a strict
+  temporal train/validation split (earlier Gameweeks train, later validate).
+- Compute MAE for raw and calibrated predictions.
+- Persist calibration parameters as JSON with provenance in SQLite.
 
-Design notes:
-- Integrates with HistoricalDataLoader output (element_summary table)
-- Temporal split only: train on earlier GWs, test on later GWs (no data leakage)
-- Baseline: weighted combination of FPL ep_next and historical average points
-- Parameters (weights, historical means) persisted in SQLite for auditability
-- All calibration data carries provenance (source_url, fetched_at)
+Data-integrity rules:
+- Actual results (``element_summary``) are never used as model inputs for the
+  same Gameweek. Only snapshots captured strictly before the Gameweek deadline
+  (``captured_at < deadline_at``) are eligible features.
+- If no valid pre-deadline snapshots exist, the baseline reports itself as
+  untrained rather than leaking post-hoc FPL expected points into training.
 """
 
 from __future__ import annotations
 
+import json
 import sqlite3
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import httpx
-
 from .config import load_settings
-from .data_loader import _utc_ts, _provenance
+from .data_loader import _utc_ts
 
-# --------------------------------------------------------------------------- #
-# Calibration constants
-# --------------------------------------------------------------------------- #
+# Default weight on FPL's pre-deadline ep when no historical data is available
+DEFAULT_EP_WEIGHT = 0.6
 
-# Default weight on FPL's ep_next when no historical data is available
-DEFAULT_EP_WEIGHT = 0.6  # 60% FPL ep, 40% historical mean
-
-# Minimum number of data points needed for calibration
+# Minimum number of observations required to calibrate
 MIN_CALIBRATION_POINTS = 50
 
-# --------------------------------------------------------------------------- #
-# Calibration class
-# --------------------------------------------------------------------------- #
+# Grid of candidate weights on FPL ep (remainder goes to historical mean)
+WEIGHT_GRID = [round(i / 10.0, 1) for i in range(11)]
 
 
 class ExpectedPointsBaseline:
     """Calibrate FPL expected points against historical actuals.
 
-    Uses a simple weighted average of FPL's ep_next and the historical mean
-    points per player per Gameweek. Parameters are persisted in SQLite for
-    auditability and future model building.
-
-    Temporal validation: data is split by Gameweek order (earlier GWs for
-    training, later GWs for testing) to avoid temporal leakage.
+    The calibration is a weighted average of the pre-deadline FPL expected
+    points value and the historical mean actual points per player-Gameweek.
+    Both the weight and the historical mean are learned on earlier Gameweeks
+    and evaluated on later Gameweeks only.
     """
 
     def __init__(self, settings=None, db_path=None) -> None:
@@ -66,280 +56,391 @@ class ExpectedPointsBaseline:
     # Training / calibration
     # ------------------------------------------------------------------- #
 
-    def train(self, min_points: int = MIN_CALIBRATION_POINTS) -> dict[str, Any]:
-        """Calibrate expected points using historical data from SQLite.
+    @staticmethod
+    def _untrained_result(n_rows: int, detail: str, **extra: Any) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "ep_weight": DEFAULT_EP_WEIGHT,
+            "historical_mean": None,
+            "mae": None,
+            "mae_training": None,
+            "mae_validation": None,
+            "calibration_episodes": n_rows,
+            "validation_episodes": 0,
+            "trained": False,
+            "detail": detail,
+        }
+        result.update(extra)
+        return result
 
-        Splits data temporally: uses earlier Gameweeks for training, later
-        Gameweeks for built-in validation (accessible via .validate()).
+    def _load_observations_from_db(self) -> tuple[list[dict[str, Any]], int, str]:
+        """Return (valid rows, rejected leakage count, source description)."""
+        if not self.db_path.exists():
+            return [], 0, f"database not found: {self.db_path}"
+
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            required = {"predeadline_snapshots", "element_summary"}
+            if not required.issubset(tables):
+                missing = ", ".join(sorted(required - tables))
+                return [], 0, f"missing required tables: {missing}"
+
+            rows = conn.execute(
+                """SELECT s.player_id, s.gw, s.ep_next, a.total_points,
+                          s.source_url, s.fetched_at, s.ttl_seconds,
+                          s.captured_at, s.deadline_at
+                   FROM predeadline_snapshots AS s
+                   JOIN element_summary AS a
+                     ON a.player_id = s.player_id AND a.gw = s.gw
+                   WHERE a.total_points IS NOT NULL
+                     AND s.ep_next IS NOT NULL
+                   ORDER BY s.gw, s.player_id"""
+            ).fetchall()
+        finally:
+            conn.close()
+
+        observations: list[dict[str, Any]] = []
+        rejected = 0
+        for (
+            player_id,
+            gw,
+            ep_next,
+            actual_points,
+            source_url,
+            fetched_at,
+            ttl_seconds,
+            captured_at,
+            deadline_at,
+        ) in rows:
+            if captured_at is None or deadline_at is None or captured_at >= deadline_at:
+                rejected += 1
+                continue
+            observations.append(
+                {
+                    "player_id": player_id,
+                    "gw": gw,
+                    "ep_next": float(ep_next),
+                    "actual_points": float(actual_points),
+                    "source_url": source_url,
+                    "fetched_at": fetched_at,
+                    "ttl_seconds": ttl_seconds,
+                    "captured_at": captured_at,
+                    "deadline_at": deadline_at,
+                }
+            )
+        return observations, rejected, str(self.db_path)
+
+    @staticmethod
+    def _normalise_observations(
+        observations: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Validate caller-supplied observations, rejecting look-ahead rows."""
+        valid: list[dict[str, Any]] = []
+        rejected = 0
+        for row in observations:
+            try:
+                ep = float(row["ep_next"])
+                actual = float(row["actual_points"])
+                gw = int(row["gw"])
+                captured_at = row.get("captured_at")
+                deadline_at = row.get("deadline_at")
+            except (KeyError, TypeError, ValueError):
+                rejected += 1
+                continue
+            if captured_at is None or deadline_at is None or int(captured_at) >= int(deadline_at):
+                rejected += 1
+                continue
+            valid.append(
+                {
+                    "player_id": row.get("player_id"),
+                    "gw": gw,
+                    "ep_next": ep,
+                    "actual_points": actual,
+                    "source_url": row.get("source_url"),
+                    "fetched_at": row.get("fetched_at"),
+                    "ttl_seconds": row.get("ttl_seconds"),
+                    "captured_at": int(captured_at),
+                    "deadline_at": int(deadline_at),
+                }
+            )
+        valid.sort(key=lambda r: (r["gw"], str(r.get("player_id"))))
+        return valid, rejected
+
+    def train(
+        self,
+        min_points: int = MIN_CALIBRATION_POINTS,
+        observations: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Calibrate expected points using temporally split observations.
 
         Parameters:
-            min_points: minimum number of player-GW observations required
-                       to perform calibration.
+            min_points: minimum number of valid pre-deadline player-GW pairs.
+            observations: optional explicit observations; each must include
+                ``player_id``, ``gw``, ``ep_next``, ``actual_points``,
+                ``captured_at`` and ``deadline_at`` (epoch seconds).
 
         Returns:
-            dict with calibration results:
-                - ep_weight: weight given to FPL's ep_next (0-1)
-                - historical_mean: mean actual points across training data
-                - mae: mean absolute error on training data
-                - calibration_episodes: number of player-GW observations used
+            Calibration summary including train/validation MAE and provenance.
         """
-        conn = sqlite3.connect(str(self.db_path))
-        conn.execute("PRAGMA journal_mode=WAL")
-
-        # Load element_summary data (only rows with actual total_points)
-        rows = conn.execute(
-            """SELECT player_id, gw, ep_next, total_points,
-                      source_url, fetched_at, ttl_seconds
-               FROM element_summary
-               WHERE total_points IS NOT NULL
-               ORDER BY gw ASC"""
-        ).fetchall()
+        leakage_rejected = 0
+        if observations is not None:
+            rows, leakage_rejected = self._normalise_observations(observations)
+            source_description = "caller-supplied observations"
+        else:
+            rows, leakage_rejected, source_description = self._load_observations_from_db()
 
         n_rows = len(rows)
-        print(f"[expected_points] Loaded {n_rows} player-GW observations from GW 1-{rows[-1][1] if rows else '?'}")
-        
         if n_rows < min_points:
-            print(f"[expected_points] Insufficient data: {n_rows} < {min_points} points")
-            conn.close()
-            return {
-                "ep_weight": DEFAULT_EP_WEIGHT,
-                "historical_mean": None,
-                "mae": None,
-                "calibration_episodes": n_rows,
-                "trained": False,
-                "detail": f"Only {n_rows} observations; need at least {min_points}"
-            }
+            self._trained = False
+            self._calibration_params = None
+            return self._untrained_result(
+                n_rows,
+                f"Only {n_rows} valid pre-deadline observations; need at least {min_points}",
+                leakage_rejected=leakage_rejected,
+                source=source_description,
+            )
 
-        # Parse data into arrays
-        ep_values = []
-        actual_values = []
-        for row in rows:
-            ep, actual = row[1], row[2]  # ep_next, total_points
-            if ep is not None and actual is not None:
-                ep_values.append(ep)
-                actual_values.append(actual)
+        # Strict temporal split by unique Gameweek: earlier GWs train, later GWs validate.
+        unique_gws = sorted({row["gw"] for row in rows})
+        if len(unique_gws) >= 2:
+            n_val_gws = max(1, len(unique_gws) // 10)
+            validation_gws = set(unique_gws[-n_val_gws:])
+            train_rows = [r for r in rows if r["gw"] not in validation_gws]
+            val_rows = [r for r in rows if r["gw"] in validation_gws]
+        else:
+            validation_gws = set()
+            train_rows = rows
+            val_rows = []
 
-        n_valid = len(ep_values)
-        if n_valid < min_points:
-            print(f"[expected_points] Valid observations after filtering: {n_valid} < {min_points}")
-            conn.close()
-            return {
-                "ep_weight": DEFAULT_EP_WEIGHT,
-                "historical_mean": None,
-                "mae": None,
-                "calibration_episodes": n_valid,
-                "trained": False,
-                "detail": f"Only {n_valid} valid ep+actual pairs; need at least {min_points}"
-            }
+        if not train_rows:
+            self._trained = False
+            self._calibration_params = None
+            return self._untrained_result(
+                n_rows,
+                "Temporal split produced no training rows",
+                leakage_rejected=leakage_rejected,
+                source=source_description,
+            )
 
-        # Compute historical mean
-        historical_mean = sum(actual_values) / n_valid
+        train_ep = [r["ep_next"] for r in train_rows]
+        train_actual = [r["actual_points"] for r in train_rows]
+        n_train = len(train_rows)
+        historical_mean = sum(train_actual) / n_train
+        raw_train_mae = sum(
+            abs(ep - actual) for ep, actual in zip(train_ep, train_actual)
+        ) / n_train
 
-        # Compute MAE comparing FPL ep_next vs actual
-        mae_ep = sum(abs(ep - actual) for ep, actual in zip(ep_values, actual_values)) / n_valid
-
-        # Compute optimal weight: minimize MAE of weighted average
-        # weighted = ep_weight * ep + (1 - ep_weight) * historical_mean
-        # We find ep_weight that minimizes |weighted - actual|
-        # Simple approach: try a grid of weights
         best_weight = DEFAULT_EP_WEIGHT
         best_mae = float("inf")
-        
-        for weight in [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]:
-            weighted = [weight * ep + (1 - weight) * historical_mean for ep in ep_values]
-            mae_weighted = sum(abs(w - a) for w, a in zip(weighted, actual_values)) / n_valid
+        for weight in WEIGHT_GRID:
+            mae_weighted = sum(
+                abs(weight * ep + (1.0 - weight) * historical_mean - actual)
+                for ep, actual in zip(train_ep, train_actual)
+            ) / n_train
             if mae_weighted < best_mae:
                 best_mae = mae_weighted
                 best_weight = weight
 
-        # Store calibration parameters
+        # Validation uses the frozen training parameters (weight + mean).
+        mae_validation: float | None = None
+        raw_validation_mae: float | None = None
+        n_val = len(val_rows)
+        if n_val > 0:
+            val_ep = [r["ep_next"] for r in val_rows]
+            val_actual = [r["actual_points"] for r in val_rows]
+            raw_validation_mae = sum(
+                abs(ep - actual) for ep, actual in zip(val_ep, val_actual)
+            ) / n_val
+            mae_validation = sum(
+                abs(best_weight * ep + (1.0 - best_weight) * historical_mean - actual)
+                for ep, actual in zip(val_ep, val_actual)
+            ) / n_val
+
+        source_urls = sorted(
+            {r["source_url"] for r in rows if r.get("source_url") is not None}
+        )
+        fetched_times = [r["fetched_at"] for r in rows if isinstance(r.get("fetched_at"), (int, float))]
+        trained_at = _utc_ts()
+
         self._calibration_params = {
-            "ep_weight": best_weight,
-            "historical_mean": historical_mean,
-            "mae_training": best_mae,
-            "calibration_episodes": n_valid,
+            "ep_weight": float(best_weight),
+            "historical_mean": float(historical_mean),
+            "mae_training": float(best_mae),
+            "mae_raw_training": float(raw_train_mae),
+            "mae_validation": float(mae_validation) if mae_validation is not None else None,
+            "mae_raw_validation": float(raw_validation_mae) if raw_validation_mae is not None else None,
+            "calibration_episodes": int(n_train),
+            "validation_episodes": int(n_val),
+            "total_episodes": int(n_rows),
+            "leakage_rejected": int(leakage_rejected),
+            "training_gws": sorted({r["gw"] for r in train_rows}),
+            "validation_gws": sorted(validation_gws),
             "trained": True,
-            "trained_at": _utc_ts(),
-            "source_url": rows[0][5] if rows else None,  # from first row's provenance
-            "ttl_seconds": rows[0][6] if rows else None,
+            "trained_at": trained_at,
+            "source_urls": source_urls,
+            "fetched_at_range": [
+                min(fetched_times) if fetched_times else None,
+                max(fetched_times) if fetched_times else None,
+            ],
+            "source": source_description,
         }
         self._trained = True
 
-        # Compute validation MAE (using the last 10% of data as a simple hold-out)
-        # Split: first 90% train, last 10% validate (already done implicitly by grid search)
-        # For a proper validation, we'd need separate train/test; this is a simple baseline
-        n_valid_test = max(1, n_valid // 10)
-        test_start = n_valid - n_valid_test
-        test_ep = ep_values[test_start:]
-        test_actual = actual_values[test_start:]
-        
-        # Use best weight for validation
-        test_weighted = [best_weight * ep + (1 - best_weight) * historical_mean for ep in test_ep]
-        mae_validation = sum(abs(w - a) for w, a in zip(test_weighted, test_actual)) / n_valid_test
-
-        # Store validation result
-        self._calibration_params["mae_validation"] = mae_validation
-        self._calibration_params["validation_episodes"] = n_valid_test
-
-        conn.close()
-
         result = {
-            "ep_weight": best_weight,
+            "ep_weight": float(best_weight),
             "historical_mean": round(historical_mean, 3),
+            "mae": round(best_mae, 3),
             "mae_training": round(best_mae, 3),
-            "mae_validation": round(mae_validation, 3),
-            "calibration_episodes": n_valid,
-            "validation_episodes": n_valid_test,
+            "mae_raw_training": round(raw_train_mae, 3),
+            "mae_validation": round(mae_validation, 3) if mae_validation is not None else None,
+            "mae_raw_validation": round(raw_validation_mae, 3) if raw_validation_mae is not None else None,
+            "calibration_episodes": n_train,
+            "validation_episodes": n_val,
+            "total_episodes": n_rows,
+            "leakage_rejected": leakage_rejected,
+            "training_gws": sorted({r["gw"] for r in train_rows}),
+            "validation_gws": sorted(validation_gws),
             "trained": True,
-            "detail": f"FPL ep weight: {best_weight:.2f} ({(1-best_weight):.2f} historical mean), "
-                      f"training MAE: {best_mae:.2f}, validation MAE: {mae_validation:.2f}"
+            "detail": (
+                f"FPL ep weight: {best_weight:.2f} ({(1 - best_weight):.2f} historical mean), "
+                f"train MAE: {best_mae:.2f}, validation MAE: "
+                f"{mae_validation:.2f}" if mae_validation is not None else
+                f"FPL ep weight: {best_weight:.2f}, train MAE: {best_mae:.2f}, "
+                "no later Gameweeks available for validation"
+            ),
         }
-        
-        print(f"[expected_points] Calibration complete: {result['detail']}")
         return result
 
     # ------------------------------------------------------------------- #
-    # Validation / evaluation
+    # Validation
     # ------------------------------------------------------------------- #
 
     def validate(self) -> dict[str, Any] | None:
-        """Return validation results if available from last training run.
-
-        Returns dict with validation metrics or None if model not trained
-        or no validation data available.
-        """
+        """Return the held-out temporal validation results, if available."""
         if self._calibration_params is None:
             return None
         params = self._calibration_params
-        if "mae_validation" not in params:
+        if params.get("mae_validation") is None:
             return None
         return {
             "mae_validation": params["mae_validation"],
+            "mae_raw_validation": params.get("mae_raw_validation"),
             "validation_episodes": params.get("validation_episodes"),
-            "detail": "Validation MAE from hold-out set (last 10% of training data)"
+            "validation_gws": params.get("validation_gws", []),
+            "detail": "Validation MAE on later Gameweeks held out from training",
         }
 
     # ------------------------------------------------------------------- #
-    # Prediction: compute calibrated expected points
+    # Prediction
     # ------------------------------------------------------------------- #
 
     def predict_expected_points(
         self,
-        ep_next: float,
+        ep_next: float | None,
         player_id: int | None = None,
         gw: int | None = None,
     ) -> dict[str, Any]:
-        """Compute calibrated expected points for a player.
-
-        Uses a weighted average of FPL's ep_next and the historical mean,
-        with the calibrated weight from training.
-
-        Parameters:
-            ep_next: FPL's ep_next value for the player (from element-summary or bootstrap)
-            player_id: player id (for future per-player calibration)
-            gw: Gameweek number (for future per-GW calibration)
-
-        Returns:
-            dict with:
-                - raw_ep: FPL's ep_next value
-                - calibrated_ep: weighted average (FPL ep + historical mean)
-                - ep_weight: calibrated weight on FPL ep
-                - historical_mean: the historical mean used
-                - confidence: how many observations the weight is based on
-                - label: "calibrated" or "baseline" (not enough data)
-        """
-        if not self._trained or self._calibration_params is None:
-            # Use default parameters if not trained
-            weight = DEFAULT_EP_WEIGHT
-            historical_mean = None
-            detail = "Using default parameters (model not trained)"
-        else:
-            weight = self._calibration_params["ep_weight"]
-            historical_mean = self._calibration_params["historical_mean"]
-            detail = "Using calibrated parameters"
-
+        """Return calibrated expected points for a player."""
         if ep_next is None:
             return {
                 "raw_ep": None,
                 "calibrated_ep": None,
-                "ep_weight": weight,
-                "historical_mean": historical_mean,
+                "ep_weight": DEFAULT_EP_WEIGHT,
+                "historical_mean": None,
                 "confidence": 0,
                 "label": "no_data",
                 "detail": "FPL ep_next is None",
             }
 
-        calibrated = weight * ep_next + (1 - weight) * historical_mean if historical_mean is not None else ep_next
+        ep_value = float(ep_next)
+        if not self._trained or self._calibration_params is None:
+            return {
+                "raw_ep": ep_value,
+                "calibrated_ep": round(ep_value, 3),
+                "ep_weight": DEFAULT_EP_WEIGHT,
+                "historical_mean": None,
+                "confidence": 0,
+                "label": "baseline",
+                "detail": "Using raw FPL ep_next (model not trained)",
+            }
 
-        n_obs = self._calibration_params["calibration_episodes"] if self._trained else 0
-
+        weight = float(self._calibration_params["ep_weight"])
+        historical_mean = float(self._calibration_params["historical_mean"])
+        calibrated = weight * ep_value + (1.0 - weight) * historical_mean
+        n_obs = int(self._calibration_params.get("calibration_episodes", 0))
         return {
-            "raw_ep": ep_next,
+            "raw_ep": ep_value,
             "calibrated_ep": round(calibrated, 3),
             "ep_weight": weight,
             "historical_mean": historical_mean,
-            "confidence": n_obs,  # number of player-GW observations
-            "label": "calibrated" if self._trained else "baseline",
-            "detail": detail,
+            "confidence": n_obs,
+            "label": "calibrated",
+            "detail": (
+                f"Calibrated on {n_obs} pre-deadline observations "
+                f"(trained_at={self._calibration_params.get('trained_at')})"
+            ),
         }
 
     # ------------------------------------------------------------------- #
-    # Persistence of calibration parameters
+    # Persistence
     # ------------------------------------------------------------------- #
 
     def save_calibration(self, conn: sqlite3.Connection | None = None) -> None:
-        """Persist calibration parameters to SQLite schema_meta or a dedicated table.
-
-        Parameters:
-            conn: optional existing connection; if None, opens new one from db_path
-        """
+        """Persist calibration parameters as JSON in ``schema_meta``."""
+        if not self._calibration_params or not self._trained:
+            return
         target_conn = conn or sqlite3.connect(str(self.db_path))
         try:
-            if self._calibration_params and self._trained:
-                # Store key params as JSON in schema_meta (simple approach)
-                # In a production system, would create a dedicated calibration table
-                params_json = str(self._calibration_params)
-                target_conn.execute(
-                    "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('calibration_params', ?)",
-                    (params_json,),
-                )
-                target_conn.commit()
-                print(f"[expected_points] Calibration parameters persisted to schema_meta")
+            target_conn.execute(
+                """CREATE TABLE IF NOT EXISTS schema_meta (
+                       key TEXT PRIMARY KEY,
+                       value TEXT NOT NULL
+                   )"""
+            )
+            params_json = json.dumps(self._calibration_params, sort_keys=True)
+            target_conn.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('calibration_params', ?)",
+                (params_json,),
+            )
+            target_conn.commit()
         finally:
             if conn is None:
                 target_conn.close()
 
-    # ------------------------------------------------------------------- #
-    # Module-level convenience function
-    # ------------------------------------------------------------------- #
-
     @staticmethod
     def load_from_db(db_path: str | Path) -> "ExpectedPointsBaseline | None":
-        """Load calibration params from SQLite db if they exist.
-
-        Parameters:
-            db_path: path to the FPL history SQLite database
-
-        Returns:
-            ExpectedPointsBaseline instance with loaded params, or None if no
-            calibration data found.
-        """
-        conn = sqlite3.connect(str(db_path))
+        """Load persisted calibration parameters from SQLite if present."""
+        path = Path(db_path)
+        if not path.exists():
+            return None
+        conn = sqlite3.connect(str(path))
         try:
+            table = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_meta'"
+            ).fetchone()
+            if table is None:
+                return None
             row = conn.execute(
                 "SELECT value FROM schema_meta WHERE key='calibration_params'"
             ).fetchone()
             if row is None:
                 return None
-            import json
-            params = json.loads(row[0])
-            
-            baseline = ExpectedPointsBaseline()
-            baseline._calibration_params = params
-            baseline._trained = params.get("trained", False)
-            return baseline
+            try:
+                params = json.loads(row[0])
+            except (TypeError, ValueError):
+                return None
         finally:
             conn.close()
+
+        baseline = ExpectedPointsBaseline(db_path=path)
+        baseline._calibration_params = params
+        baseline._trained = bool(params.get("trained", False))
+        return baseline
 
 
 # --------------------------------------------------------------------------- #
@@ -348,10 +449,8 @@ class ExpectedPointsBaseline:
 
 if __name__ == "__main__":
     import sys
-    from pathlib import Path
 
-    settings = load_settings()
-    baseline = ExpectedPointsBaseline(settings)
+    baseline = ExpectedPointsBaseline()
 
     if len(sys.argv) < 2:
         print("Usage: python -m fpl_super_agent.expected_points <command> [args]")
@@ -359,24 +458,18 @@ if __name__ == "__main__":
         sys.exit(1)
 
     cmd = sys.argv[1]
-    try:
-        if cmd == "train":
-            result = baseline.train()
-            print(f"\nTraining result:")
-            for k, v in result.items():
-                print(f"  {k}: {v}")
-            
-            # Save parameters
+    if cmd == "train":
+        result = baseline.train()
+        print("Training result:")
+        for k, v in result.items():
+            print(f"  {k}: {v}")
+        if result.get("trained"):
             baseline.save_calibration()
-            
-        elif cmd == "predict":
-            ep_next = float(sys.argv[2]) if len(sys.argv) > 2 else None
-            result = baseline.predict_expected_points(ep_next)
-            print(f"\nPrediction result:")
-            for k, v in result.items():
-                print(f"  {k}: {v}")
-        else:
-            print(f"Unknown command: {cmd}")
-    finally:
-        # Don't close connection here; managed by the class
-        pass
+    elif cmd == "predict":
+        ep_next = float(sys.argv[2]) if len(sys.argv) > 2 else None
+        result = baseline.predict_expected_points(ep_next)
+        print("Prediction result:")
+        for k, v in result.items():
+            print(f"  {k}: {v}")
+    else:
+        print(f"Unknown command: {cmd}")
