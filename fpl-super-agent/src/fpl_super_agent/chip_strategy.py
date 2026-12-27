@@ -504,8 +504,10 @@ class ChipStrategyEngine:
         baseline_conf = self._average_confidence(baseline_used_records)
 
         weights = self._weights_for(strategy_key)
+        gw_value = int(current_gameweek)
+        chips_remaining = self._remaining_chips(gw_value, used_by_gw)
         return {
-            "current_gameweek": int(current_gameweek),
+            "current_gameweek": gw_value,
             "strategy": strategy_key,
             "weights": weights,
             "current_records": current_records,
@@ -519,6 +521,7 @@ class ChipStrategyEngine:
             "baseline_confidence": float(baseline_conf),
             "used_by_gw": used_by_gw,
             "chips_used_count": sum(len(v) for v in used_by_gw.values()),
+            "chips_remaining": chips_remaining,
             "pool_opt_1": None,
             "pool_opt_5": None,
         }
@@ -639,6 +642,34 @@ class ChipStrategyEngine:
     @staticmethod
     def _half_for_gameweek(gw: int) -> str:
         return "first_half" if gw <= FIRST_HALF_END else "second_half"
+
+    @staticmethod
+    def _remaining_chips(
+        current_gameweek: int, used_by_gw: Dict[int, List[str]]
+    ) -> int:
+        """Count chips still usable in the season from ``current_gameweek``.
+
+        First-half chips expire after GW19, so from GW20 onward only unused
+        second-half copies (out of four) remain available. Before expiry, unused
+        first-half copies plus all four second-half copies remain usable.
+        """
+        if not (1 <= current_gameweek <= LAST_GAMEWEEK):
+            return 0
+        if current_gameweek <= FIRST_HALF_END:
+            used_first_half = sum(
+                1
+                for gw, chips in used_by_gw.items()
+                if 1 <= gw <= FIRST_HALF_END and gw <= current_gameweek
+                for _ in chips
+            )
+            return max(0, 8 - used_first_half)
+        used_second_half = sum(
+            1
+            for gw, chips in used_by_gw.items()
+            if FIRST_HALF_END < gw <= LAST_GAMEWEEK and gw <= current_gameweek
+            for _ in chips
+        )
+        return max(0, 4 - used_second_half)
 
     def _chip_status(
         self,
@@ -849,7 +880,7 @@ class ChipStrategyEngine:
             downside_risk=0.0,
             strategy=ctx["strategy"],
             rationale=f"{chip_type} unavailable: {reason}",
-            chips_remaining=max(0, 8 - ctx["chips_used_count"]),
+            chips_remaining=ctx["chips_remaining"],
             flexibility_loss=0.0,
             chip_available=False,
             unavailable_reason=reason,
@@ -879,7 +910,7 @@ class ChipStrategyEngine:
             downside_risk=max(0.0, float(downside)),
             strategy=ctx["strategy"],
             rationale=rationale,
-            chips_remaining=max(0, 8 - ctx["chips_used_count"] - 1),
+            chips_remaining=max(0, ctx["chips_remaining"] - 1),
             flexibility_loss=float(flexibility_loss),
             chip_available=True,
             unavailable_reason="",
@@ -1140,7 +1171,6 @@ class ChipStrategyEngine:
                 is_recommended=False,
             )
         baseline = ctx["baseline_5gw"]
-        used = ctx["chips_used_count"]
         return ChipStrategyResult(
             chip_used=None,
             gameweek=None,
@@ -1151,7 +1181,7 @@ class ChipStrategyEngine:
             downside_risk=0.0,
             strategy=ctx["strategy"],
             rationale="No chip used; current squad projected over the 5GW horizon.",
-            chips_remaining=max(0, 8 - used),
+            chips_remaining=ctx["chips_remaining"],
             flexibility_loss=0.0,
             chip_available=True,
             unavailable_reason="",
