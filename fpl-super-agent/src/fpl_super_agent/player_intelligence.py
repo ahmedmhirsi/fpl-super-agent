@@ -98,7 +98,6 @@ def build_player_view(
         "penalty_misses": _safe_int(element.get("penalty_misses")),
         "bonuses": _safe_int(element.get("bonuses")),
         "sum_of_weights": _safe_int(element.get("sum_of_weights")),
-        "ict_index": _safe_float(element.get("ict_index")),
         # Scout fields
         "news": element.get("news"),
         "scout_risks": element.get("scout_risks"),
