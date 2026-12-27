@@ -18,6 +18,7 @@ Data-integrity rules:
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -117,20 +118,32 @@ class ExpectedPointsBaseline:
             captured_at,
             deadline_at,
         ) in rows:
-            if captured_at is None or deadline_at is None or captured_at >= deadline_at:
+            try:
+                ep_value = float(ep_next)
+                actual_value = float(actual_points)
+                gw_value = int(gw)
+                captured_ts = int(captured_at)
+                deadline_ts = int(deadline_at)
+            except (TypeError, ValueError, OverflowError):
+                rejected += 1
+                continue
+            if not (math.isfinite(ep_value) and math.isfinite(actual_value)):
+                rejected += 1
+                continue
+            if captured_ts >= deadline_ts:
                 rejected += 1
                 continue
             observations.append(
                 {
                     "player_id": player_id,
-                    "gw": gw,
-                    "ep_next": float(ep_next),
-                    "actual_points": float(actual_points),
+                    "gw": gw_value,
+                    "ep_next": ep_value,
+                    "actual_points": actual_value,
                     "source_url": source_url,
                     "fetched_at": fetched_at,
                     "ttl_seconds": ttl_seconds,
-                    "captured_at": captured_at,
-                    "deadline_at": deadline_at,
+                    "captured_at": captured_ts,
+                    "deadline_at": deadline_ts,
                 }
             )
         return observations, rejected, str(self.db_path)
@@ -143,16 +156,22 @@ class ExpectedPointsBaseline:
         valid: list[dict[str, Any]] = []
         rejected = 0
         for row in observations:
+            if not isinstance(row, dict):
+                rejected += 1
+                continue
             try:
                 ep = float(row["ep_next"])
                 actual = float(row["actual_points"])
                 gw = int(row["gw"])
-                captured_at = row.get("captured_at")
-                deadline_at = row.get("deadline_at")
-            except (KeyError, TypeError, ValueError):
+                captured_at = int(row["captured_at"])
+                deadline_at = int(row["deadline_at"])
+            except (KeyError, TypeError, ValueError, OverflowError):
                 rejected += 1
                 continue
-            if captured_at is None or deadline_at is None or int(captured_at) >= int(deadline_at):
+            if not (math.isfinite(ep) and math.isfinite(actual)):
+                rejected += 1
+                continue
+            if captured_at >= deadline_at:
                 rejected += 1
                 continue
             valid.append(
@@ -164,8 +183,8 @@ class ExpectedPointsBaseline:
                     "source_url": row.get("source_url"),
                     "fetched_at": row.get("fetched_at"),
                     "ttl_seconds": row.get("ttl_seconds"),
-                    "captured_at": int(captured_at),
-                    "deadline_at": int(deadline_at),
+                    "captured_at": captured_at,
+                    "deadline_at": deadline_at,
                 }
             )
         valid.sort(key=lambda r: (r["gw"], str(r.get("player_id"))))
@@ -436,6 +455,13 @@ class ExpectedPointsBaseline:
                 return None
         finally:
             conn.close()
+        if not isinstance(params, dict):
+            return None
+        if params.get("trained") and not {
+            "ep_weight",
+            "historical_mean",
+        }.issubset(params):
+            return None
 
         baseline = ExpectedPointsBaseline(db_path=path)
         baseline._calibration_params = params
