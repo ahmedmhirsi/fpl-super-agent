@@ -1204,6 +1204,8 @@ class ChipStrategyEngine:
             if result.expected_points_delta <= 0.0:
                 continue
             score = result.expected_points_delta * (1.0 + uw) - dw * result.downside_risk
+            if score <= 0.0:
+                continue
             if best_score is None or score > best_score + 1e-12:
                 best_score = score
                 best_chip = chip_type
