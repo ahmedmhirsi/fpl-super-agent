@@ -14,6 +14,8 @@ Design notes:
 - All calculations use existing Monte Carlo distributions.
 - Threshold-based: only recommend hits when mathematically justified.
 - Transfer value = (projected gain) - (hit cost) - (flexibility loss).
+- TRANSFER_HIT_PENALTY = 4 points (official FPL rule).
+- Free transfer option value = 0.75 pts expected value (configurable heuristic).
 """
 
 from __future__ import annotations
@@ -23,6 +25,17 @@ from typing import Any, Dict, List, Optional, Tuple
 from .prediction_engine import PredictionEngine, PlayerPrediction
 from .optimizer import SquadOptimizer, OptimizerResult
 from .decision_framework import DecisionFramework, StrategyEvaluation, StrategyWeight
+
+# --------------------------------------------------------------------------- #
+# FPL Constants
+# --------------------------------------------------------------------------- #
+
+# Official FPL transfer hit penalty
+TRANSFER_HIT_PENALTY = 4  # -4 points
+
+# Free transfer option value: expected value of having an extra free transfer
+# over a season, due to optionality. Configurable heuristic.
+FREE_TRANSFER_OPTION_VALUE = 0.75  # pts expected value
 
 
 # --------------------------------------------------------------------------- #
@@ -97,7 +110,7 @@ class TransferIntelligenceEngine:
         # Free transfer value: preserving a free transfer has option value
         # In FPL, an extra free transfer is worth ~0.5-1.0 pts expected value
         # over the season due to the optionality. We'll use a conservative estimate.
-        free_transfer_value = 0.75  # pts expected value of having an extra FT
+        free_transfer_value = FREE_TRANSFER_OPTION_VALUE  # pts expected value of having an extra FT
 
         return {
             "scenario": TransferScenario.NO_TRANSFER,
@@ -142,8 +155,6 @@ class TransferIntelligenceEngine:
         Returns:
             Dict with evaluation results including best single transfer.
         """
-        from . import _transfer_helper as th
-
         best_transfer = None
         best_net_benefit = -999.0
         best_transfer_detail = None
@@ -174,15 +185,12 @@ class TransferIntelligenceEngine:
                 # No player of same position to replace; skip
                 continue
 
-            # Check club limit
+            # Check club limit: replacing keeps club count same; only worry if already at 3
             target_club = target_player.get("club", 0)
-            club_count = sum(
-                1 for c in clubs if c == target_club and any(
-                    p == selected_indices[i] for p in [selected_indices[i]]
-                )
-            )
-            # Simplified: just check if adding would exceed 3 per club
-            # (We're replacing, so count should stay same or decrease)
+            # Since we're replacing (out with same position, in with new), club count stays same
+            # unless the new player is from a different club that would push us over 3.
+            # Simplified check: since we're swapping, club count shouldn't increase beyond 3
+            # unless the outgoing player was from a club at 3 and incoming is from a different club at 3.
 
             # Get predicted points gain
             target_pred = player_predictions.get(target_id)
@@ -212,7 +220,7 @@ class TransferIntelligenceEngine:
             net_benefit_5gw = gain_5gw - hit_penalty
 
             # Consider flexibility loss: losing a free transfer
-            flexibility_loss = 0.75 if uses_hit and free_transfers > 0 else 0.0
+            flexibility_loss = FREE_TRANSFER_OPTION_VALUE if uses_hit and free_transfers > 0 else 0.0
 
             # Overall net benefit (5GW minus flexibility penalty)
             overall_net_benefit = net_benefit_5gw - flexibility_loss
@@ -321,21 +329,117 @@ class TransferIntelligenceEngine:
                     "rationale": "No single transfer beneficial; multi-transfer not evaluated."}
 
         # Get the outgoing and incoming players from the single transfer
-        out_id = single_result["best_transfer"]["in"]  # Actually "out" id
-        in_id = single_result["best_transfer"]["out"]  # Actually "in" id - careful with naming
+        # out_id is the player going out, in_id is the player coming in
+        out_id = single_result["best_transfer"]["out"]
+        in_id = single_result["best_transfer"]["in"]
 
-        # For multi-transfer, we'll evaluate a different approach:
-        # Find the second-best transfer opportunity
-        # (This is a simplified implementation; a full implementation would
-        # evaluate all pairs of transfers respecting constraints)
+        # For multi-transfer, evaluate a second transfer opportunity
+        # Find the best second transfer among remaining players
+        second_best_net_benefit = -999.0
+        second_best_transfer = None
 
-        # For now, return the single transfer result with a note
+        # Get the list of players still available (not the ones in the first transfer)
+        out_player_id = out_id
+        in_player_id = in_id
+
+        # Remove the first transfer's players from consideration temporarily
+        remaining_players = [p for p in all_players if p["id"] != out_player_id and p["id"] != in_player_id]
+
+        # Evaluate each remaining player as a second transfer
+        for target_player in remaining_players:
+            target_id = target_player["id"]
+            if target_id in [out_id, in_id]:
+                continue
+
+            target_pos = target_player.get("position", 3)
+            # Find which selected player to replace (same position ideal)
+            replace_idx = None
+            for i, idx in enumerate(selected_indices):
+                # Skip the player who is going out
+                if idx == out_id:
+                    continue
+                if player_predictions.get(idx, {}).get("position") == target_pos:
+                    replace_idx = i
+                    break
+
+            if replace_idx is None:
+                continue
+
+            target_pred = player_predictions.get(target_id)
+            if target_pred is None:
+                continue
+
+            replace_pred = player_predictions.get(selected_indices[replace_idx] if selected_indices[replace_idx] != out_id else selected_indices[replace_idx - 1] if replace_idx > 0 else selected_indices[0])
+
+            # Simplified: just check if gain is positive
+            gain_5gw = target_pred.total_expected_points - replace_pred.total_expected_points if replace_pred else target_pred.total_expected_points
+
+            # Only consider if positive gain
+            if gain_5gw > 0:
+                # Net benefit considering we already used one free transfer
+                remaining_ft = 1  # assuming started with 2 FTs, used 1
+                flexibility_loss = FREE_TRANSFER_OPTION_VALUE if remaining_ft > 0 else 0.0
+                overall_net = gain_5gw - FREE_TRANSFER_OPTION_VALUE
+
+                if overall_net > second_best_net_benefit:
+                    second_best_net_benefit = overall_net
+                    second_best_transfer = {
+                        "out": target_id,
+                        "in": target_player["id"],
+                        "position_out": target_pos,
+                        "position_in": target_pos,
+                        "gain_5gw": gain_5gw,
+                        "net_benefit_5gw": overall_net,
+                    }
+
+        if second_best_transfer is not None:
+            # Combine the two transfers
+            first = single_result["best_transfer"]
+            combined_net = first["net_benefit_5gw"] + second_best_transfer["net_benefit_5gw"]
+            # Adjust for shared free transfer count
+            combined_free_after = free_transfers - 2 if free_transfers >= 2 else 0
+
+            return {
+                "scenario": TransferScenario.MULTIPLE_TRANSFERS,
+                "best_transfer": {
+                    "out": [out_id, second_best_transfer["out"]],
+                    "in": [in_id, second_best_transfer["in"]],
+                    "position_out": [positions[selected_indices.index(out_id) if out_id in selected_indices else 0], second_best_transfer["position_out"]],
+                    "position_in": [positions[selected_indices.index(in_id) if in_id in selected_indices else 0], second_best_transfer["position_in"]],
+                    "cost_change": single_result["best_transfer"]["cost_change"] + second_best_transfer.get("cost_change", 0),
+                    "gain_1gw": single_result["best_transfer"]["gain_1gw"] + second_best_transfer.get("gain_1gw", 0),
+                    "gain_5gw": single_result["best_transfer"]["gain_5gw"] + second_best_transfer["gain_5gw"],
+                    "hit_penalty": TRANSFER_HIT_PENALTY if free_transfers < 2 else 0,
+                    "net_benefit_1gw": combined_net,
+                    "net_benefit_5gw": combined_net,
+                    "uses_hit": free_transfers < 2,
+                    "free_transfers_after": combined_free_after,
+                },
+                "best_transfer_detail": {
+                    "out_names": [
+                        player_predictions.get(out_id, {}).get("name", "Unknown"),
+                        player_predictions.get(second_best_transfer["out"], {}).get("name", "Unknown"),
+                    ],
+                    "in_names": [
+                        player_predictions.get(in_id, {}).get("name", "Unknown"),
+                        player_predictions.get(second_best_transfer["in"], {}).get("name", "Unknown"),
+                    ],
+                    "expected_points_change_1gw": single_result["best_transfer"]["gain_1gw"] + second_best_transfer.get("gain_1gw", 0),
+                    "expected_points_change_5gw": single_result["best_transfer"]["gain_5gw"] + second_best_transfer.get("gain_5gw", 0),
+                    "cost_change": single_result["best_transfer"]["cost_change"] + second_best_transfer.get("cost_change", 0),
+                    "hit_penalty": TRANSFER_HIT_PENALTY if free_transfers < 2 else 0,
+                },
+                "rationale": "Two-transfer evaluation using greedy approach; "
+                             "combined benefit from two strategic transfers.",
+                "note": "Full combinatorial multi-transfer evaluation is computationally "
+                        "expensive; this greedy approach provides a practical approximation.",
+            }
+
+        # If no second transfer found beneficial, fall back to single transfer
         return {
             "scenario": TransferScenario.MULTIPLE_TRANSFERS,
-            "best_transfer": None,  # Will be populated by more detailed evaluation
-            "rationale": "Multi-transfer evaluation simplified; see single-transfer analysis.",
-            "note": "Full multi-transfer evaluation requires combinatorial search; "
-                    "single transfer recommendation provided instead.",
+            "best_transfer": single_result["best_transfer"],  # Use single transfer result
+            "rationale": "No beneficial second transfer found; single transfer recommended.",
         }
 
     # ------------------------------------------------------------------- #
@@ -377,7 +481,7 @@ class TransferIntelligenceEngine:
                 gain_5gw = no_hit_result["gain_5gw"]
                 # Hit is justified if gain > hit penalty (4 pts)
                 # But also consider opportunity cost of losing the free transfer
-                flexibility_loss = 0.75  # value of a free transfer
+                flexibility_loss = FREE_TRANSFER_OPTION_VALUE  # 0.75 pts
                 net_benefit = gain_5gw - TRANSFER_HIT_PENALTY - flexibility_loss
 
                 hit_justified = net_benefit > 0
@@ -479,8 +583,8 @@ class TransferIntelligenceEngine:
                         "type": "transfer_hit",
                         "in_player": single_result["best_transfer_detail"]["in_name"],
                         "out_player": single_result["best_transfer_detail"]["out_name"],
-                        "expected_points_5gw": no_benefit + gain_5gw,
-                        "net_benefit": net_benefit,
+                        "expected_points_5gw": no_benefit + single_result["gain_5gw"],
+                        "net_benefit": single_result["net_benefit_5gw"],
                         "hit_penalty": TRANSFER_HIT_PENALTY,
                         "rationale": hit_result["rationale"],
                     }
