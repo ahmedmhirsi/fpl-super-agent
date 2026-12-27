@@ -10,46 +10,71 @@ _src_dir = Path(__file__).resolve().parent.parent
 if str(_src_dir) not in sys.path:
     sys.path.insert(0, str(_src_dir))
 
+from fpl_super_agent import __version__
 from fpl_super_agent.config import load_settings
 from fpl_super_agent.data_loader import HistoricalDataLoader
-from fpl_super_agent.player_intelligence import PlayerIntelligence
 
 
-def main(argv: list[str] | None = None) -> None:
-    """CLI entry point."""
+def build_parser():
+    """Build the command-line argument parser."""
     import argparse
 
     parser = argparse.ArgumentParser(
         prog="fpl-super-agent",
-        description="FPL SUPER AGENT: Semi-autonomous Fantasy Premier League intelligence platform",
+        description=(
+            "FPL SUPER AGENT: Semi-autonomous Fantasy Premier League "
+            "intelligence platform"
+        ),
     )
-    parser.add_command("status", help="Show configuration and status")
-    parser.add_command("load-data", help="Load historical FPL data into SQLite")
-    parser.add_command("analyze", help="Analyze squad and generate recommendations")
+    subparsers = parser.add_subparsers(dest="command")
+    subparsers.add_parser("status", help="Show configuration and status")
+    subparsers.add_parser(
+        "load-data", help="Load historical FPL data into SQLite"
+    )
+    subparsers.add_parser(
+        "analyze", help="Analyze squad and generate recommendations"
+    )
+    return parser
 
+
+def main(argv: list[str] | None = None) -> None:
+    """CLI entry point."""
+    parser = build_parser()
     args = parser.parse_args(argv)
 
     if args.command == "status":
         settings = load_settings()
-        print(f"FPL SUPER AGENT v{__import__('fpl_super_agent').__version__}")
-        print(f"Entry ID configured: {settings.entry_id is not None}")
+        print(f"FPL SUPER AGENT v{__version__}")
+        print(
+            f"Entry ID configured: {settings.effective_entry_id is not None}"
+        )
         print(f"Cache directory: {settings.cache_dir}")
+        print(f"Mock mode: {settings.use_mock_data}")
         print(f"Python: {sys.version}")
 
     elif args.command == "load-data":
         settings = load_settings()
-        loader = HistoricalDataLoader(settings)
-        print("Loading historical FPL data...")
-        loader.load_bootstrap()
-        loader.load_fixtures()
-        loader.load_element_summaries()
-        print("Historical data load complete.")
+        try:
+            with HistoricalDataLoader(settings) as loader:
+                print("Loading historical FPL data...")
+                bootstrap = loader.load_bootstrap()
+                fixtures = loader.load_fixtures()
+                summaries = loader.load_element_summaries()
+        except (RuntimeError, ValueError, NotImplementedError) as exc:
+            print(f"Data load failed: {exc}", file=sys.stderr)
+            raise SystemExit(1) from exc
+        print(
+            "Historical data load complete: "
+            f"{len(bootstrap.get('elements', []))} players, "
+            f"{len(fixtures)} fixtures, "
+            f"{len(summaries)} player summaries."
+        )
 
     elif args.command == "analyze":
         # Minimal analyze command - will be expanded in later tasks
         print("Analysis mode - under construction")
         settings = load_settings()
-        print(f"Entry ID: {settings.entry_id}")
+        print(f"Entry ID: {settings.effective_entry_id}")
 
     else:
         parser.print_help()
